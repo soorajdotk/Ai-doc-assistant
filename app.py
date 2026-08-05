@@ -1,5 +1,8 @@
 import streamlit as st
 import os
+from utils.parser import parse_document
+from utils.chunker import chunk_documents
+from utils.vector_store import VectorStore
 
 # Set page config for a premium layout
 st.set_page_config(
@@ -119,6 +122,52 @@ st.markdown("""
         border-bottom: 2px solid rgba(128, 128, 128, 0.15);
         padding-bottom: 0.5rem;
     }
+
+    /* Result Card Styling */
+    .result-card {
+        background-color: var(--secondary-background-color);
+        border: 1px solid rgba(128, 128, 128, 0.15);
+        border-radius: 12px;
+        padding: 1.25rem;
+        margin-bottom: 1rem;
+        box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);
+        transition: transform 0.2s, border-color 0.2s;
+    }
+    .result-card:hover {
+        transform: translateY(-2px);
+        border-color: #6366f1;
+        box-shadow: 0 6px 12px rgba(0,0,0,0.1);
+    }
+    .result-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-bottom: 1px solid rgba(128, 128, 128, 0.15);
+        padding-bottom: 0.5rem;
+        margin-bottom: 0.75rem;
+    }
+    .result-source {
+        font-weight: 700;
+        color: #6366f1;
+        font-size: 0.95rem;
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+    }
+    .score-badge {
+        background-color: rgba(99, 102, 241, 0.1);
+        color: #6366f1;
+        padding: 0.2rem 0.6rem;
+        border-radius: 6px;
+        font-size: 0.8rem;
+        font-weight: 700;
+    }
+    .result-text {
+        font-size: 0.95rem;
+        color: var(--text-color);
+        line-height: 1.6;
+        white-space: pre-wrap;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -155,14 +204,38 @@ def save_uploaded_file(uploaded_file):
         f.write(uploaded_file.getbuffer())
     return file_path
 
+# Track indexed files and session-state vector store
+if "indexed_files" not in st.session_state:
+    st.session_state.indexed_files = []
+if "vector_store" not in st.session_state:
+    st.session_state.vector_store = None
+
+uploaded_filenames = [f.name for f in uploaded_files] if uploaded_files else []
+
+# Re-index if the set of uploaded files changed
+if uploaded_files and (st.session_state.indexed_files != uploaded_filenames):
+    with st.spinner("Processing and indexing documents..."):
+        all_chunks = []
+        for uploaded_file in uploaded_files:
+            file_path = save_uploaded_file(uploaded_file)
+            parsed_docs = parse_document(file_path)
+            chunks = chunk_documents(parsed_docs)
+            all_chunks.extend(chunks)
+            
+        # Create and build vector store
+        vs = VectorStore()
+        vs.add_documents(all_chunks)
+        st.session_state.vector_store = vs
+        st.session_state.indexed_files = uploaded_filenames
+elif not uploaded_files:
+    st.session_state.vector_store = None
+    st.session_state.indexed_files = []
+
 # Display files and status
 if uploaded_files:
     st.markdown("<h2 class='section-title'>Uploaded</h2>", unsafe_allow_html=True)
     
     for uploaded_file in uploaded_files:
-        # Save to disk
-        file_path = save_uploaded_file(uploaded_file)
-        
         # Get file size
         size_bytes = uploaded_file.size
         if size_bytes < 1024 * 1024:
@@ -194,3 +267,41 @@ if uploaded_files:
             </div>
         </div>
         """, unsafe_allow_html=True)
+
+# Question / Query Section
+if st.session_state.vector_store is not None:
+    st.markdown("<h2 class='section-title'>Ask a Question</h2>", unsafe_allow_html=True)
+    
+    query = st.text_input(
+        "Enter your question:",
+        placeholder="e.g., What is the refund period?",
+        label_visibility="collapsed"
+    )
+    
+    if query:
+        with st.spinner("Searching matching document chunks..."):
+            results = st.session_state.vector_store.similarity_search(query, k=5)
+            
+        if results:
+            st.markdown("<h3 style='margin-top: 1.5rem; margin-bottom: 1rem; font-size: 1.15rem; font-weight: 700;'>Top Matching Chunks</h3>", unsafe_allow_html=True)
+            for idx, res in enumerate(results, 1):
+                # Determine file type icon
+                ext = os.path.splitext(res["source"])[1].lower()
+                if ext == ".pdf":
+                    doc_icon = "📕"
+                elif ext == ".md":
+                    doc_icon = "📘"
+                else:
+                    doc_icon = "📝"
+                    
+                st.markdown(f"""
+                <div class="result-card">
+                    <div class="result-header">
+                        <span class="result-source">{doc_icon} {res['source']} (Page {res['page']})</span>
+                        <span class="score-badge">Rank #{idx}</span>
+                    </div>
+                    <div class="result-text">{res['text']}</div>
+                </div>
+                """, unsafe_allow_html=True)
+        else:
+            st.warning("No matching document chunks found.")
