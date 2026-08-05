@@ -3,6 +3,7 @@ import os
 from utils.parser import parse_document
 from utils.chunker import chunk_documents
 from utils.vector_store import VectorStore
+from utils.rag import generate_answer
 
 # Set page config for a premium layout
 st.set_page_config(
@@ -180,9 +181,17 @@ st.markdown("""
 
 st.markdown("<p class='subtitle-text'>Upload your contract documents, guides, or markdown files to get instant answers and insights.</p>", unsafe_allow_html=True)
 
-# Navigation / Info in Sidebar
+# Navigation / Info & API Key input in Sidebar
 st.sidebar.markdown("## Navigation")
 st.sidebar.info("Upload documents here to begin. Once uploaded, the documents are processed for analysis.")
+
+st.sidebar.markdown("## API Configuration")
+api_key = st.sidebar.text_input(
+    "Gemini API Key:",
+    type="password",
+    value=os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "",
+    help="Enter your Gemini API key. Prefilled from environment/.env if available."
+)
 
 # File upload section
 st.markdown("<h2 class='section-title'>Upload Documents</h2>", unsafe_allow_html=True)
@@ -210,41 +219,56 @@ if "indexed_files" not in st.session_state:
 if "vector_store" not in st.session_state:
     st.session_state.vector_store = None
 
-uploaded_filenames = [f.name for f in uploaded_files] if uploaded_files else []
+# Scan the uploads folder for pre-existing files to enable instant start
+existing_files = []
+if os.path.exists(UPLOAD_DIR):
+    existing_files = [f for f in os.listdir(UPLOAD_DIR) if os.path.isfile(os.path.join(UPLOAD_DIR, f)) and os.path.splitext(f)[1].lower() in [".pdf", ".txt", ".md"]]
 
-# Re-index if the set of uploaded files changed
-if uploaded_files and (st.session_state.indexed_files != uploaded_filenames):
+# Determine active files list
+files_to_process = []
+file_sources = []
+
+if uploaded_files:
+    for uploaded_file in uploaded_files:
+        file_path = save_uploaded_file(uploaded_file)
+        files_to_process.append(file_path)
+        file_sources.append(uploaded_file.name)
+elif existing_files:
+    for filename in existing_files:
+        files_to_process.append(os.path.join(UPLOAD_DIR, filename))
+        file_sources.append(filename)
+
+# Re-index if the active set of files changed
+if files_to_process and (st.session_state.indexed_files != file_sources):
     with st.spinner("Processing and indexing documents..."):
         all_chunks = []
-        for uploaded_file in uploaded_files:
-            file_path = save_uploaded_file(uploaded_file)
+        for file_path in files_to_process:
             parsed_docs = parse_document(file_path)
             chunks = chunk_documents(parsed_docs)
             all_chunks.extend(chunks)
             
-        # Create and build vector store
         vs = VectorStore()
         vs.add_documents(all_chunks)
         st.session_state.vector_store = vs
-        st.session_state.indexed_files = uploaded_filenames
-elif not uploaded_files:
+        st.session_state.indexed_files = file_sources
+elif not files_to_process:
     st.session_state.vector_store = None
     st.session_state.indexed_files = []
 
 # Display files and status
-if uploaded_files:
-    st.markdown("<h2 class='section-title'>Uploaded</h2>", unsafe_allow_html=True)
+if files_to_process:
+    st.markdown("<h2 class='section-title'>Uploaded Documents</h2>", unsafe_allow_html=True)
     
-    for uploaded_file in uploaded_files:
-        # Get file size
-        size_bytes = uploaded_file.size
+    for file_path in files_to_process:
+        filename = os.path.basename(file_path)
+        size_bytes = os.path.getsize(file_path)
         if size_bytes < 1024 * 1024:
             size_str = f"{size_bytes / 1024:.1f} KB"
         else:
             size_str = f"{size_bytes / (1024 * 1024):.1f} MB"
             
         # Determine file type icon
-        ext = os.path.splitext(uploaded_file.name)[1].lower()
+        ext = os.path.splitext(filename)[1].lower()
         if ext == ".pdf":
             icon = "📕"
         elif ext == ".md":
@@ -258,7 +282,7 @@ if uploaded_files:
             <div class="file-info">
                 <div class="file-icon">{icon}</div>
                 <div>
-                    <div class="file-name-text">{uploaded_file.name}</div>
+                    <div class="file-name-text">{filename}</div>
                     <div class="file-meta">{size_str} • Ready to query</div>
                 </div>
             </div>
@@ -283,7 +307,20 @@ if st.session_state.vector_store is not None:
             results = st.session_state.vector_store.similarity_search(query, k=5)
             
         if results:
-            st.markdown("<h3 style='margin-top: 1.5rem; margin-bottom: 1rem; font-size: 1.15rem; font-weight: 700;'>Top Matching Chunks</h3>", unsafe_allow_html=True)
+            # Generate answer using LLM
+            with st.spinner("Generating answer from LLM..."):
+                answer = generate_answer(query, results, api_key=api_key)
+                
+            # Styled Answer UI
+            st.markdown("<h2 class='section-title'>AI Answer</h2>", unsafe_allow_html=True)
+            st.markdown(f"""
+            <div style="background-color: var(--secondary-background-color); border-left: 5px solid #6366f1; border-radius: 8px; padding: 1.5rem; margin-bottom: 2rem; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
+                <div style="font-size: 1.05rem; line-height: 1.6; color: var(--text-color);">{answer}</div>
+            </div>
+            """, unsafe_allow_html=True)
+            
+            # Display matching chunks below
+            st.markdown("<h3 style='margin-top: 1.5rem; margin-bottom: 1rem; font-size: 1.15rem; font-weight: 700;'>Matching Sources Used</h3>", unsafe_allow_html=True)
             for idx, res in enumerate(results, 1):
                 # Determine file type icon
                 ext = os.path.splitext(res["source"])[1].lower()
