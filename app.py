@@ -248,18 +248,42 @@ elif existing_files:
 if files_to_process and (st.session_state.indexed_files != file_sources):
     with st.spinner("Processing and indexing documents..."):
         all_chunks = []
+        failed_files = []
         for file_path in files_to_process:
-            parsed_docs = parse_document(file_path)
-            chunks = chunk_documents(parsed_docs)
-            all_chunks.extend(chunks)
-            
-        vs = VectorStore()
-        vs.add_documents(all_chunks)
-        st.session_state.vector_store = vs
-        st.session_state.indexed_files = file_sources
+            try:
+                # Check for empty files
+                if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+                    raise ValueError("File is empty (0 bytes) or does not exist.")
+                parsed_docs = parse_document(file_path)
+                chunks = chunk_documents(parsed_docs)
+                all_chunks.extend(chunks)
+            except Exception as e:
+                failed_files.append((os.path.basename(file_path), str(e)))
+                # Purge invalid file from directory to avoid endless retries
+                if os.path.exists(file_path):
+                    try:
+                        os.remove(file_path)
+                    except:
+                        pass
+
+        # Print detailed warning cards for any ingestion errors
+        for name, err in failed_files:
+            st.error(f"⚠️ Error processing '{name}': {err}. Please ensure it is a valid format and try again.")
+
+        if all_chunks:
+            vs = VectorStore()
+            vs.add_documents(all_chunks)
+            st.session_state.vector_store = vs
+            # Keep only the successfully indexed files in state
+            success_names = [os.path.basename(f) for f in files_to_process if os.path.basename(f) not in [fn for fn, _ in failed_files]]
+            st.session_state.indexed_files = success_names
+        else:
+            st.session_state.vector_store = None
+            st.session_state.indexed_files = []
 elif not files_to_process:
     st.session_state.vector_store = None
     st.session_state.indexed_files = []
+
 
 # Display files and status with delete buttons to remove them
 if files_to_process:
@@ -322,7 +346,11 @@ if st.session_state.vector_store is not None:
         )
     
     if query:
-        # 1. Conversation rewrite for follow-up questions using memory
+        if len(query.strip()) < 3:
+            st.warning("⚠️ Please ask a complete, meaningful question (at least 3 characters).")
+        else:
+            # 1. Conversation rewrite for follow-up questions using memory
+
         with st.spinner("Analyzing conversation history..."):
             rewritten_query = rewrite_question(query, st.session_state.chat_history, api_key=api_key)
             
@@ -391,3 +419,6 @@ if len(st.session_state.chat_history) > 1:
         st.markdown(f"**Q:** {q}")
         st.markdown(f"**A:** {a}")
         st.markdown("---")
+else:
+    st.info("👋 Welcome! Please upload one or more documents (PDF, TXT, or MD) to get started.")
+
