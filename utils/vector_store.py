@@ -33,21 +33,28 @@ class VectorStore:
                 "text": chunk["text"]
             })
 
-    def similarity_search(self, query: str, k: int = 4) -> list[dict]:
-        """Performs L2 similarity search on the FAISS index and returns matching metadata."""
+    def similarity_search(self, query: str, k: int = 4, source_filter: str = None) -> list[dict]:
+        """Performs L2 similarity search on the FAISS index and returns matching metadata, supporting source filtering."""
         if self.index is None or not self.metadata:
             return []
             
         query_embedding = self.model.encode([query], show_progress_bar=False)
         query_embedding = np.array(query_embedding).astype('float32')
         
-        distances, indices = self.index.search(query_embedding, k)
+        search_k = max(k * 10, 50) if source_filter else k
+        distances, indices = self.index.search(query_embedding, search_k)
         
         results = []
         for idx in indices[0]:
             if idx != -1 and idx < len(self.metadata):
-                results.append(self.metadata[idx])
+                chunk = self.metadata[idx]
+                if source_filter and chunk["source"] != source_filter:
+                    continue
+                results.append(chunk)
+                if len(results) == k:
+                    break
         return results
+
 
     def save(self, directory: str):
         """Saves the FAISS index and serialized metadata to a local directory."""

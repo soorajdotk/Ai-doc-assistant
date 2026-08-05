@@ -3,7 +3,7 @@ import os
 from utils.parser import parse_document
 from utils.chunker import chunk_documents
 from utils.vector_store import VectorStore
-from utils.rag import generate_answer
+from utils.rag import generate_answer, rewrite_question
 
 # Set page config for a premium layout
 st.set_page_config(
@@ -53,10 +53,6 @@ st.markdown("""
         border: 1px solid rgba(128, 128, 128, 0.15);
         border-radius: 16px;
         padding: 1rem 1.5rem;
-        margin-bottom: 0.75rem;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
         box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -1px rgba(0, 0, 0, 0.03);
         transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
     }
@@ -185,6 +181,16 @@ st.markdown("<p class='subtitle-text'>Upload your contract documents, guides, or
 st.sidebar.markdown("## Navigation")
 st.sidebar.info("Upload documents here to begin. Once uploaded, the documents are processed for analysis.")
 
+# Track chat history memory in session state
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = []
+
+if st.session_state.chat_history:
+    if st.sidebar.button("🧹 Clear Chat History"):
+        st.session_state.chat_history = []
+        st.sidebar.success("Chat history cleared!")
+        st.rerun()
+
 st.sidebar.markdown("## API Configuration")
 api_key = st.sidebar.text_input(
     "Gemini API Key:",
@@ -255,7 +261,7 @@ elif not files_to_process:
     st.session_state.vector_store = None
     st.session_state.indexed_files = []
 
-# Display files and status
+# Display files and status with delete buttons to remove them
 if files_to_process:
     st.markdown("<h2 class='section-title'>Uploaded Documents</h2>", unsafe_allow_html=True)
     
@@ -269,76 +275,119 @@ if files_to_process:
             
         # Determine file type icon
         ext = os.path.splitext(filename)[1].lower()
-        if ext == ".pdf":
-            icon = "📕"
-        elif ext == ".md":
-            icon = "📘"
-        else:
-            icon = "📝"
+        icon = "📕" if ext == ".pdf" else ("📘" if ext == ".md" else "📝")
             
-        # Styled Card HTML for visual confirmation of "✓ Ready"
-        st.markdown(f"""
-        <div class="file-card">
-            <div class="file-info">
-                <div class="file-icon">{icon}</div>
-                <div>
-                    <div class="file-name-text">{filename}</div>
-                    <div class="file-meta">{size_str} • Ready to query</div>
+        col1, col2 = st.columns([5, 1])
+        with col1:
+            st.markdown(f"""
+            <div class="file-card">
+                <div class="file-info">
+                    <div class="file-icon">{icon}</div>
+                    <div>
+                        <div class="file-name-text">{filename}</div>
+                        <div class="file-meta">{size_str} • Ready to query</div>
+                    </div>
+                </div>
+                <div class="ready-badge">
+                    <span>✓ Ready</span>
                 </div>
             </div>
-            <div class="ready-badge">
-                <span>✓ Ready</span>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
+            """, unsafe_allow_html=True)
+        with col2:
+            st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+            if st.button("🗑️ Remove", key=f"del_{filename}"):
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                if filename in st.session_state.indexed_files:
+                    st.session_state.indexed_files.remove(filename)
+                st.rerun()
 
 # Question / Query Section
 if st.session_state.vector_store is not None:
     st.markdown("<h2 class='section-title'>Ask a Question</h2>", unsafe_allow_html=True)
     
-    query = st.text_input(
-        "Enter your question:",
-        placeholder="e.g., What is the refund period?",
-        label_visibility="collapsed"
-    )
+    # Document Filter & Search Row
+    cols_search = st.columns([2, 5])
+    with cols_search[0]:
+        sources = ["All Documents"] + list(set(chunk["source"] for chunk in st.session_state.vector_store.metadata))
+        selected_source = st.selectbox("Search Filter:", sources)
+        if selected_source == "All Documents":
+            selected_source = None
+            
+    with cols_search[1]:
+        query = st.text_input(
+            "Enter your question:",
+            placeholder="e.g., What is the refund period?",
+            key="user_query_input"
+        )
     
     if query:
+        # 1. Conversation rewrite for follow-up questions using memory
+        with st.spinner("Analyzing conversation history..."):
+            rewritten_query = rewrite_question(query, st.session_state.chat_history, api_key=api_key)
+            
+        # 2. Similarity search with optional source filter
         with st.spinner("Searching matching document chunks..."):
-            results = st.session_state.vector_store.similarity_search(query, k=5)
+            results = st.session_state.vector_store.similarity_search(rewritten_query, k=5, source_filter=selected_source)
             
         if results:
-            # Generate answer using LLM
+            # 3. Generate answer using LLM
             with st.spinner("Generating answer from LLM..."):
-                answer = generate_answer(query, results, api_key=api_key)
+                answer, confidence = generate_answer(rewritten_query, results, api_key=api_key)
+                
+            # 4. Save to chat history memory
+            # Avoid appending duplicates if user submits same query
+            if not st.session_state.chat_history or st.session_state.chat_history[-1][0] != query:
+                st.session_state.chat_history.append((query, answer))
                 
             # Styled Answer UI
             st.markdown("<h2 class='section-title'>AI Answer</h2>", unsafe_allow_html=True)
+            
+            # Confidence Indicator rendering
+            conf_color = "#10b981" if confidence == "High" else ("#f59e0b" if confidence == "Medium" else "#ef4444")
+            
             st.markdown(f"""
             <div style="background-color: var(--secondary-background-color); border-left: 5px solid #6366f1; border-radius: 8px; padding: 1.5rem; margin-bottom: 2rem; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
-                <div style="font-size: 1.05rem; line-height: 1.6; color: var(--text-color);">{answer}</div>
+                <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem;">
+                    <span style="font-weight: 700; font-size: 0.85rem; text-transform: uppercase; color: #9ca3af;">Confidence:</span>
+                    <span style="background-color: {conf_color}22; color: {conf_color}; padding: 0.15rem 0.6rem; border-radius: 4px; font-size: 0.8rem; font-weight: 700;">{confidence}</span>
+                </div>
+                <div style="font-size: 1.05rem; line-height: 1.6; color: var(--text-color); font-weight: 500; white-space: pre-wrap;">{answer}</div>
             </div>
             """, unsafe_allow_html=True)
             
-            # Display matching chunks below
-            st.markdown("<h3 style='margin-top: 1.5rem; margin-bottom: 1rem; font-size: 1.15rem; font-weight: 700;'>Matching Sources Used</h3>", unsafe_allow_html=True)
+            # Display matching chunks for source attribution
+            st.markdown("<h3 style='margin-top: 1.5rem; margin-bottom: 1rem; font-size: 1.15rem; font-weight: 700;'>Source Attribution</h3>", unsafe_allow_html=True)
             for idx, res in enumerate(results, 1):
-                # Determine file type icon
                 ext = os.path.splitext(res["source"])[1].lower()
-                if ext == ".pdf":
-                    doc_icon = "📕"
-                elif ext == ".md":
-                    doc_icon = "📘"
-                else:
-                    doc_icon = "📝"
-                    
+                doc_icon = "📕" if ext == ".pdf" else ("📘" if ext == ".md" else "📝")
+                
                 st.markdown(f"""
                 <div class="result-card">
                     <div class="result-header">
                         <span class="result-source">{doc_icon} {res['source']} (Page {res['page']})</span>
-                        <span class="score-badge">Rank #{idx}</span>
+                        <span class="score-badge">Chunk Reference #{idx}</span>
                     </div>
-                    <div class="result-text">{res['text']}</div>
+                    <div class="result-text">"{res['text'].strip()}"</div>
                 </div>
                 """, unsafe_allow_html=True)
         else:
-            st.warning("No matching document chunks found.")
+            # Better "Information not found." requirement
+            st.markdown("<h2 class='section-title'>AI Answer</h2>", unsafe_allow_html=True)
+            st.markdown("""
+            <div style="background-color: var(--secondary-background-color); border-left: 5px solid #ef4444; border-radius: 8px; padding: 1.5rem; margin-bottom: 2rem; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);">
+                <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem;">
+                    <span style="font-weight: 700; font-size: 0.85rem; text-transform: uppercase; color: #9ca3af;">Confidence:</span>
+                    <span style="background-color: #ef444422; color: #ef4444; padding: 0.15rem 0.6rem; border-radius: 4px; font-size: 0.8rem; font-weight: 700;">Low</span>
+                </div>
+                <div style="font-size: 1.05rem; line-height: 1.6; color: var(--text-color); font-weight: 500;">Information not found.</div>
+            </div>
+            """, unsafe_allow_html=True)
+            
+# Conversation History Log at bottom
+if len(st.session_state.chat_history) > 1:
+    st.markdown("<h2 class='section-title'>Chat History</h2>", unsafe_allow_html=True)
+    for q, a in st.session_state.chat_history[:-1]:
+        st.markdown(f"**Q:** {q}")
+        st.markdown(f"**A:** {a}")
+        st.markdown("---")
